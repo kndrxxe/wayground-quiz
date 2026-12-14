@@ -570,6 +570,10 @@ const loadLocalReports = (): SavedSessionReport[] => {
 };
 
 const loadEnvConfig = () => {
+  const metaEnv =
+    typeof import.meta !== 'undefined' && (import.meta as any).env
+      ? (import.meta as any).env
+      : {};
   const winEnv =
     typeof window !== 'undefined'
       ? ((window as unknown as { __ENV__?: Record<string, string> }).__ENV__ || {})
@@ -580,9 +584,14 @@ const loadEnvConfig = () => {
       ? (globalThis as unknown as { process: { env: Record<string, string> } }).process.env
       : {};
 
-  const envUrl = winEnv.VITE_SUPABASE_URL || procEnv.VITE_SUPABASE_URL || '';
-  const envKey = winEnv.VITE_SUPABASE_ANON_KEY || procEnv.VITE_SUPABASE_ANON_KEY || '';
-  return { url: envUrl, anonKey: envKey };
+  const envUrl =
+    metaEnv.VITE_SUPABASE_URL || winEnv.VITE_SUPABASE_URL || procEnv.VITE_SUPABASE_URL || '';
+  const envKey =
+    metaEnv.VITE_SUPABASE_ANON_KEY ||
+    winEnv.VITE_SUPABASE_ANON_KEY ||
+    procEnv.VITE_SUPABASE_ANON_KEY ||
+    '';
+  return { url: envUrl.trim(), anonKey: envKey.trim() };
 };
 
 const loadSupabaseSdk = (): Promise<any> => {
@@ -1498,7 +1507,7 @@ export default function App() {
       authSub?.data?.subscription?.unsubscribe();
     };
   }, [supabase]);
-  
+
   useEffect(() => {
     if (!hostSession || hostSession.phase !== 'question') return;
     const bots = hostSession.students.filter(
