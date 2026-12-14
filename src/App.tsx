@@ -1403,29 +1403,34 @@ export default function App() {
     }
     setTeacherTab('reports');
   };
+
   useEffect(() => {
-    if (!supabase || sbStatus !== 'connected') return;
+    let cancelled = false;
 
-    const loadCloudData = async () => {
+    const fetchCloudReports = async () => {
+      if (!supabase) return;
       const { data: { session } } = await supabase.auth.getSession();
-      if (!session?.user) return;
+      if (!session?.user) {
+        if (!cancelled) setSavedReports([]);
+        return;
+      }
 
-      const { data: reportRows, error: reportError } = await supabase
+      const { data: reportRows, error: reportErr } = await supabase
         .from('session_reports')
         .select('*')
         .order('created_at', { ascending: false });
 
-      if (!reportError && reportRows) {
+      if (!cancelled && !reportErr && reportRows) {
         setSavedReports(
           reportRows.map((r: any) => ({
             id: r.id,
             pin: r.pin,
-            quizId: r.quiz_id,
+            quizId: r.quiz_id || '',
             quizTitle: r.quiz_title,
-            playedAt: r.played_at || new Date(r.created_at).toLocaleString(),
-            totalQuestions: r.total_questions,
-            avgAccuracy: r.avg_accuracy,
-            totalCheatFlags: r.total_cheat_flags,
+            playedAt: r.played_at || (r.created_at ? new Date(r.created_at).toLocaleString() : 'Saved'),
+            totalQuestions: r.total_questions || 0,
+            avgAccuracy: r.avg_accuracy || 0,
+            totalCheatFlags: r.total_cheat_flags || 0,
             students: r.students || [],
             questionStats: r.question_stats || []
           }))
@@ -1433,9 +1438,67 @@ export default function App() {
       }
     };
 
-    loadCloudData();
-  }, [sbStatus]);
+    async function verifySupabase() {
+      if (!supabase) {
+        setSbStatus('local_fallback');
+        return;
+      }
+      setSbStatus('checking');
+      try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        if (!cancelled && sessionData?.session?.user) {
+          setTeacherAuthenticated(true);
+          setEducatorEmail(sessionData.session.user.email || 'Educator');
+        }
 
+        const { data: quizRows, error: quizErr } = await supabase
+          .from('quizzes')
+          .select('*')
+          .order('created_at', { ascending: false });
+
+        if (cancelled) return;
+        if (quizErr) {
+          console.warn('Supabase table check warning:', quizErr.message);
+          setSbStatus('local_fallback');
+          return;
+        }
+        setSbStatus('connected');
+
+        if (quizRows && quizRows.length > 0) {
+          setQuizzes(
+            quizRows.map((row: any) => ({
+              id: row.id,
+              title: row.title,
+              subject: row.subject || 'General',
+              description: row.description || '',
+              createdAt: row.created_at?.split('T')[0] || '2026-12-14',
+              questions: row.questions || []
+            }))
+          );
+        }
+
+        await fetchCloudReports();
+      } catch {
+        if (!cancelled) setSbStatus('local_fallback');
+      }
+    }
+
+    verifySupabase();
+
+    const authSub = supabase?.auth?.onAuthStateChange((_event: string, session: any) => {
+      if (session?.user) {
+        fetchCloudReports();
+      } else {
+        setSavedReports([]);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      authSub?.data?.subscription?.unsubscribe();
+    };
+  }, [supabase]);
+  
   useEffect(() => {
     if (!hostSession || hostSession.phase !== 'question') return;
     const bots = hostSession.students.filter(
