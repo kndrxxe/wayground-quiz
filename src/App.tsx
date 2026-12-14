@@ -9,7 +9,6 @@ import {
   Plus,
   Trash2,
   Edit3,
-  CheckCircle2,
   Trophy,
   Clock,
   Flame,
