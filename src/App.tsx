@@ -1195,17 +1195,27 @@ export default function App() {
 
     if (supabase && sbStatus === 'connected') {
       try {
-        await supabase.from('session_reports').insert({
-          id: newReport.id,
-          pin: newReport.pin,
-          quiz_id: newReport.quizId,
-          quiz_title: newReport.quizTitle,
-          total_questions: newReport.totalQuestions,
-          avg_accuracy: newReport.avgAccuracy,
-          total_cheat_flags: newReport.totalCheatFlags,
-          students: newReport.students,
-          question_stats: newReport.questionStats
-        });
+        const { data: { user: currentUser } } = await supabase.auth.getUser();
+
+        if (currentUser) {
+          const { error } = await supabase.from('session_reports').insert({
+            id: newReport.id,
+            teacher_id: currentUser.id,
+            pin: newReport.pin,
+            quiz_id: newReport.quizId,
+            quiz_title: newReport.quizTitle,
+            played_at: newReport.playedAt,
+            total_questions: newReport.totalQuestions,
+            avg_accuracy: newReport.avgAccuracy,
+            total_cheat_flags: newReport.totalCheatFlags,
+            students: newReport.students,
+            question_stats: newReport.questionStats
+          });
+
+          if (error) {
+            console.error('Supabase insert error (session_reports):', error.message);
+          }
+        }
       } catch (err) {
         console.warn('Could not sync session report to Supabase:', err);
       }
