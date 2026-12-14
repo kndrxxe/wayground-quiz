@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   Shield,
+  ShieldAlert,
   Lock,
   Unlock,
   Users,
@@ -9,7 +10,6 @@ import {
   Trash2,
   Edit3,
   CheckCircle2,
-  XCircle,
   Trophy,
   Clock,
   Flame,
@@ -28,7 +28,10 @@ import {
   AlertTriangle,
   RefreshCw,
   Volume2,
-  VolumeX
+  VolumeX,
+  Download,
+  FileSpreadsheet,
+  FolderCheck
 } from 'lucide-react';
 
 // ============================================================================
@@ -60,17 +63,27 @@ interface Quiz {
   questions: Question[];
 }
 
+interface CheatIncident {
+  type: 'tab_switch' | 'window_blur' | 'copy_attempt' | 'context_menu';
+  label: string;
+  timestamp: string;
+  questionNumber: number;
+}
+
 interface StudentPlayer {
   id: string;
   nickname: string;
   avatar: AvatarOption;
   score: number;
   streak: number;
+  correctCount: number;
   isBot: boolean;
   currentAnswer: number | null;
   answerTimeMs: number | null;
   lastCorrect: boolean | null;
   lastPointsEarned: number;
+  cheatCount: number;
+  cheatLogs: CheatIncident[];
 }
 
 interface QuestionStat {
@@ -79,6 +92,19 @@ interface QuestionStat {
   correctCount: number;
   totalStudents: number;
   answeredCount: number;
+}
+
+interface SavedSessionReport {
+  id: string;
+  pin: string;
+  quizId: string;
+  quizTitle: string;
+  playedAt: string;
+  totalQuestions: number;
+  avgAccuracy: number;
+  totalCheatFlags: number;
+  students: StudentPlayer[];
+  questionStats: QuestionStat[];
 }
 
 type SessionPhase = 'lobby' | 'question' | 'question_results' | 'ended';
@@ -93,6 +119,7 @@ interface LiveHostSession {
   questionStartedAt: number | null;
   students: StudentPlayer[];
   questionStats: QuestionStat[];
+  savedToReports?: boolean;
 }
 
 interface SanitizedQuestion {
@@ -114,6 +141,7 @@ interface SanitizedStudent {
   hasAnsweredCurrent: boolean;
   lastCorrect: boolean | null;
   lastPointsEarned: number;
+  cheatCount: number;
 }
 
 interface SanitizedSession {
@@ -142,7 +170,7 @@ interface ToastMessage {
 }
 
 type PortalView = 'landing' | 'teacher_auth' | 'teacher_app' | 'student_join' | 'student_app';
-type TeacherTab = 'dashboard' | 'editor' | 'live_host';
+type TeacherTab = 'dashboard' | 'editor' | 'live_host' | 'reports';
 type MusicTrack = 'none' | 'lobby' | 'question';
 
 // ============================================================================
@@ -159,7 +187,9 @@ class SoundEngine {
   private ensureContext(): AudioContext | null {
     if (typeof window === 'undefined') return null;
     if (!this.ctx) {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (AudioCtx) {
         this.ctx = new AudioCtx();
       }
@@ -265,6 +295,11 @@ class SoundEngine {
     this.playNote(174.61, 'sawtooth', 0.24, 0.11, 0.13);
   }
 
+  public alertBeep() {
+    this.playNote(440, 'sawtooth', 0.12, 0.12, 0);
+    this.playNote(349.23, 'sawtooth', 0.16, 0.12, 0.1);
+  }
+
   public podiumFanfare() {
     const fanfare = [523.25, 659.25, 783.99, 1046.5, 783.99, 1046.5];
     const times = [0, 0.11, 0.22, 0.34, 0.5, 0.64];
@@ -277,11 +312,13 @@ class SoundEngine {
 const soundEngine = new SoundEngine();
 
 // ============================================================================
-// CONSTANTS & INITIAL SAMPLE DATA
+// CONSTANTS & LOCAL PERSISTENCE KEYS
 // ============================================================================
 
 const CHANNEL_NAME = 'wayground_quiz_realtime_v1';
 const STORAGE_STATE_KEY = 'wayground_quiz_shared_state_v1';
+const SAVED_QUIZZES_KEY = 'wayground_saved_quizzes_v1';
+const SAVED_REPORTS_KEY = 'wayground_saved_reports_v1';
 
 const AVATARS: AvatarOption[] = [
   { id: 'fox', emoji: '🦊', name: 'Cyber Fox', color: 'from-orange-500 to-amber-500' },
@@ -413,7 +450,7 @@ const SAMPLE_QUIZZES: Quiz[] = [
 ];
 
 // ============================================================================
-// UTILITY FUNCTIONS & SUPABASE CLIENT HELPER
+// UTILITY FUNCTIONS, CSV EXPORT & SUPABASE CLIENT HELPER
 // ============================================================================
 
 const generateRoomPin = (): string => Math.floor(100000 + Math.random() * 900000).toString();
@@ -445,6 +482,91 @@ const copyTextToClipboard = async (text: string): Promise<boolean> => {
   } catch {
     return false;
   }
+};
+
+const exportReportToCSV = (report: {
+  quizTitle: string;
+  pin: string;
+  playedAt?: string;
+  totalQuestions: number;
+  students: StudentPlayer[];
+}) => {
+  const sorted = [...report.students].sort((a, b) => b.score - a.score);
+  const headers = [
+    'Rank',
+    'Student Nickname',
+    'Player Type',
+    'Total Score',
+    'Correct Answers',
+    'Total Questions',
+    'Accuracy (%)',
+    'Max Streak',
+    'Integrity Status',
+    'Cheating Alerts Count',
+    'Incident Details'
+  ];
+
+  const rows = sorted.map((st, idx) => {
+    const accuracy =
+      report.totalQuestions > 0
+        ? Math.round(((st.correctCount || 0) / report.totalQuestions) * 100)
+        : 0;
+    const status = st.cheatCount > 0 ? `FLAGGED (${st.cheatCount})` : 'CLEAN';
+    const incidents = (st.cheatLogs || [])
+      .map((c) => `[Q${c.questionNumber} ${c.timestamp}] ${c.label}`)
+      .join(' | ');
+
+    return [
+      idx + 1,
+      `"${st.nickname.replace(/"/g, '""')}"`,
+      st.isBot ? 'Bot' : 'Student',
+      st.score,
+      st.correctCount || 0,
+      report.totalQuestions,
+      `${accuracy}%`,
+      st.streak,
+      `"${status}"`,
+      st.cheatCount || 0,
+      `"${incidents.replace(/"/g, '""')}"`
+    ].join(',');
+  });
+
+  const csvContent =
+    'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows].join('\n');
+  const encodedUri = encodeURI(csvContent);
+  const link = document.createElement('a');
+  const safeTitle = report.quizTitle.replace(/[^a-z0-9]/gi, '_').toLowerCase();
+  link.setAttribute('href', encodedUri);
+  link.setAttribute('download', `${safeTitle}_room_${report.pin}_scores.csv`);
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+};
+
+const loadLocalQuizzes = (): Quiz[] => {
+  try {
+    const raw = localStorage.getItem(SAVED_QUIZZES_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+  } catch {
+    // Ignore
+  }
+  return SAMPLE_QUIZZES;
+};
+
+const loadLocalReports = (): SavedSessionReport[] => {
+  try {
+    const raw = localStorage.getItem(SAVED_REPORTS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // Ignore
+  }
+  return [];
 };
 
 const loadEnvConfig = () => {
@@ -518,7 +640,8 @@ const buildStudentSafePayload = (session: LiveHostSession | null): SanitizedSess
       isBot: s.isBot,
       hasAnsweredCurrent: s.currentAnswer !== null && s.currentAnswer !== undefined,
       lastCorrect: isRevealPhase ? s.lastCorrect : null,
-      lastPointsEarned: isRevealPhase ? s.lastPointsEarned : 0
+      lastPointsEarned: isRevealPhase ? s.lastPointsEarned : 0,
+      cheatCount: s.cheatCount || 0
     }))
   };
 };
@@ -570,7 +693,8 @@ export default function App() {
     };
   }, [envConfig.url, envConfig.anonKey]);
 
-  const [quizzes, setQuizzes] = useState<Quiz[]>(SAMPLE_QUIZZES);
+  const [quizzes, setQuizzes] = useState<Quiz[]>(loadLocalQuizzes);
+  const [savedReports, setSavedReports] = useState<SavedSessionReport[]>(loadLocalReports);
   const [editingQuiz, setEditingQuiz] = useState<Quiz | null>(null);
   const [hostSession, setHostSession] = useState<LiveHostSession | null>(null);
 
@@ -587,6 +711,23 @@ export default function App() {
       setToast((prev) => (prev && Date.now() - prev.id >= 2900 ? null : prev));
     }, 3200);
   };
+
+  // Persist quizzes & reports to localStorage automatically as a reliable backup
+  useEffect(() => {
+    try {
+      localStorage.setItem(SAVED_QUIZZES_KEY, JSON.stringify(quizzes));
+    } catch {
+      // Ignore
+    }
+  }, [quizzes]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SAVED_REPORTS_KEY, JSON.stringify(savedReports));
+    } catch {
+      // Ignore
+    }
+  }, [savedReports]);
 
   const toggleSound = () => {
     const next = !soundEnabled;
@@ -668,7 +809,7 @@ export default function App() {
   }, []);
 
   // ==========================================================================
-  // VERIFY SUPABASE CONNECTION, RESTORE EDUCATOR SESSION & LOAD QUIZZES
+  // VERIFY SUPABASE CONNECTION, RESTORE EDUCATOR SESSION, LOAD QUIZZES & REPORTS
   // ==========================================================================
   useEffect(() => {
     let cancelled = false;
@@ -685,27 +826,51 @@ export default function App() {
           setEducatorEmail(sessionData.session.user.email || 'Educator');
         }
 
-        const { data, error } = await supabase
+        const { data: quizRows, error: quizErr } = await supabase
           .from('quizzes')
           .select('*')
           .order('created_at', { ascending: false });
 
         if (cancelled) return;
-        if (error) {
-          console.warn('Supabase table check warning:', error.message);
+        if (quizErr) {
+          console.warn('Supabase table check warning:', quizErr.message);
           setSbStatus('local_fallback');
           return;
         }
         setSbStatus('connected');
-        if (data && data.length > 0) {
+
+        if (quizRows && quizRows.length > 0) {
           setQuizzes(
-            data.map((row: any) => ({
+            quizRows.map((row: any) => ({
               id: row.id,
               title: row.title,
               subject: row.subject || 'General',
               description: row.description || '',
               createdAt: row.created_at?.split('T')[0] || '2026-12-14',
               questions: row.questions || []
+            }))
+          );
+        }
+
+        // Load saved session reports from Supabase if table exists
+        const { data: reportRows } = await supabase
+          .from('session_reports')
+          .select('*')
+          .order('created_at', { ascending: false });
+
+        if (!cancelled && reportRows && reportRows.length > 0) {
+          setSavedReports(
+            reportRows.map((r: any) => ({
+              id: r.id,
+              pin: r.pin,
+              quizId: r.quiz_id || '',
+              quizTitle: r.quiz_title,
+              playedAt: r.created_at ? new Date(r.created_at).toLocaleString() : 'Saved',
+              totalQuestions: r.total_questions || 0,
+              avgAccuracy: r.avg_accuracy || 0,
+              totalCheatFlags: r.total_cheat_flags || 0,
+              students: r.students || [],
+              questionStats: r.question_stats || []
             }))
           );
         }
@@ -786,11 +951,14 @@ export default function App() {
               avatar: payload.student.avatar,
               score: 0,
               streak: 0,
+              correctCount: 0,
               isBot: false,
               currentAnswer: null,
               answerTimeMs: null,
               lastCorrect: null,
-              lastPointsEarned: 0
+              lastPointsEarned: 0,
+              cheatCount: 0,
+              cheatLogs: []
             }
           ];
         }
@@ -824,12 +992,44 @@ export default function App() {
             ...s,
             score: s.score + pointsEarned,
             streak: newStreak,
+            correctCount: (s.correctCount || 0) + (isCorrect ? 1 : 0),
             currentAnswer: payload.optionIndex,
             answerTimeMs: Date.now() - startedAt,
             lastCorrect: isCorrect,
             lastPointsEarned: pointsEarned
           };
         });
+
+        const nextSession = { ...prev, students: updatedStudents };
+        broadcastSafeState(nextSession);
+        return nextSession;
+      }
+
+      if (actionType === 'CHEAT_ALERT') {
+        let flaggedNickname = '';
+        const updatedStudents = prev.students.map((s) => {
+          if (s.id !== payload.studentId) return s;
+          flaggedNickname = s.nickname;
+          const incident: CheatIncident = {
+            type: payload.incidentType,
+            label: payload.label,
+            timestamp: payload.timestamp || new Date().toLocaleTimeString(),
+            questionNumber: (prev.currentQuestionIndex || 0) + 1
+          };
+          return {
+            ...s,
+            cheatCount: (s.cheatCount || 0) + 1,
+            cheatLogs: [...(s.cheatLogs || []), incident]
+          };
+        });
+
+        if (flaggedNickname) {
+          soundEngine.alertBeep();
+          showToast(
+            `⚠️ Integrity Alert: ${flaggedNickname} (${payload.label})`,
+            'error'
+          );
+        }
 
         const nextSession = { ...prev, students: updatedStudents };
         broadcastSafeState(nextSession);
@@ -959,6 +1159,60 @@ export default function App() {
   }, [sanitizedSession?.currentQuestionIndex, sanitizedSession?.phase, submittedAnswerForQ]);
 
   // ==========================================================================
+  // SAVE COMPLETED SESSION REPORT (SUPABASE + LOCAL STORAGE)
+  // ==========================================================================
+
+  const persistCompletedReport = async (sessionToSave: LiveHostSession) => {
+    if (sessionToSave.savedToReports) return;
+
+    const totalPossible =
+      sessionToSave.students.length * Math.max(1, sessionToSave.questions.length);
+    const totalCorrect = sessionToSave.students.reduce(
+      (sum, s) => sum + (s.correctCount || 0),
+      0
+    );
+    const avgAccuracy =
+      totalPossible > 0 ? Math.round((totalCorrect / totalPossible) * 100) : 0;
+    const totalCheatFlags = sessionToSave.students.reduce(
+      (sum, s) => sum + (s.cheatCount || 0),
+      0
+    );
+
+    const newReport: SavedSessionReport = {
+      id: generateId('rep'),
+      pin: sessionToSave.pin,
+      quizId: sessionToSave.quizId,
+      quizTitle: sessionToSave.quizTitle,
+      playedAt: new Date().toLocaleString(),
+      totalQuestions: sessionToSave.questions.length,
+      avgAccuracy,
+      totalCheatFlags,
+      students: sessionToSave.students,
+      questionStats: sessionToSave.questionStats
+    };
+
+    setSavedReports((prev) => [newReport, ...prev]);
+
+    if (supabase && sbStatus === 'connected') {
+      try {
+        await supabase.from('session_reports').insert({
+          id: newReport.id,
+          pin: newReport.pin,
+          quiz_id: newReport.quizId,
+          quiz_title: newReport.quizTitle,
+          total_questions: newReport.totalQuestions,
+          avg_accuracy: newReport.avgAccuracy,
+          total_cheat_flags: newReport.totalCheatFlags,
+          students: newReport.students,
+          question_stats: newReport.questionStats
+        });
+      } catch (err) {
+        console.warn('Could not sync session report to Supabase:', err);
+      }
+    }
+  };
+
+  // ==========================================================================
   // TEACHER ACTIONS
   // ==========================================================================
 
@@ -974,7 +1228,8 @@ export default function App() {
       currentQuestionIndex: 0,
       questionStartedAt: null,
       students: [],
-      questionStats: []
+      questionStats: [],
+      savedToReports: false
     };
     setHostSession(newSession);
     await broadcastSafeState(newSession);
@@ -1019,11 +1274,14 @@ export default function App() {
       avatar: AVATARS[(hostSession.students.length + idx) % AVATARS.length],
       score: 0,
       streak: 0,
+      correctCount: 0,
       isBot: true,
       currentAnswer: null,
       answerTimeMs: null,
       lastCorrect: null,
-      lastPointsEarned: 0
+      lastPointsEarned: 0,
+      cheatCount: 0,
+      cheatLogs: []
     }));
 
     const nextSession: LiveHostSession = {
@@ -1104,18 +1362,24 @@ export default function App() {
     broadcastSafeState(nextSession);
   };
 
-  const handleEndSession = () => {
+  const handleEndSession = async () => {
     if (!hostSession) return;
     const endedSession: LiveHostSession = {
       ...hostSession,
-      phase: 'ended'
+      phase: 'ended',
+      savedToReports: true
     };
     setHostSession(endedSession);
+    await persistCompletedReport(endedSession);
     broadcastSafeState(endedSession);
+    showToast('Game ended & full results report saved permanently!', 'success');
   };
 
   const handleCloseLiveRoom = async () => {
     soundEngine.click();
+    if (hostSession && !hostSession.savedToReports && hostSession.students.length > 0) {
+      await persistCompletedReport(hostSession);
+    }
     const oldPin = hostSession?.pin;
     setHostSession(null);
     setSanitizedSession(null);
@@ -1127,7 +1391,7 @@ export default function App() {
     if (supabase && sbStatus === 'connected' && oldPin) {
       await supabase.from('live_rooms').delete().eq('pin', oldPin);
     }
-    setTeacherTab('dashboard');
+    setTeacherTab('reports');
   };
 
   useEffect(() => {
@@ -1303,7 +1567,7 @@ export default function App() {
       </header>
 
       {toast && (
-        <div className="fixed bottom-5 right-5 z-50 animate-bounce">
+        <div className="fixed bottom-5 right-5 z-50 animate-bounce max-w-sm">
           <div
             className={`flex items-center gap-2.5 px-4 py-3 rounded-2xl shadow-2xl border-2 backdrop-blur-md text-sm font-bold ${
               toast.type === 'error'
@@ -1362,6 +1626,8 @@ export default function App() {
             educatorEmail={educatorEmail}
             quizzes={quizzes}
             setQuizzes={setQuizzes}
+            savedReports={savedReports}
+            setSavedReports={setSavedReports}
             supabase={supabase}
             sbStatus={sbStatus}
             teacherTab={teacherTab}
@@ -1440,6 +1706,19 @@ export default function App() {
                 optionIndex: optionIdx
               });
             }}
+            onReportCheatIncident={(incidentType, label) => {
+              if (!sanitizedSession || !studentIdentity) return;
+              if (sanitizedSession.phase !== 'question' && sanitizedSession.phase !== 'question_results') {
+                return;
+              }
+              sendStudentAction('CHEAT_ALERT', {
+                pin: sanitizedSession.pin,
+                studentId: studentIdentity.id,
+                incidentType,
+                label,
+                timestamp: new Date().toLocaleTimeString()
+              });
+            }}
             onChangeAvatar={(newAvatar) => {
               if (!studentIdentity) return;
               soundEngine.click();
@@ -1492,7 +1771,7 @@ function LandingGate({
         <div className="text-center max-w-2xl mx-auto mb-12">
           <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-purple-500/15 border border-purple-400/35 text-purple-200 text-xs font-extrabold tracking-wide mb-5 shadow-md">
             <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-            <span>WAYGROUND ARCADE • ROLE-ISOLATED LIVE QUIZZES</span>
+            <span>WAYGROUND ARCADE • ANTI-CHEAT LIVE ASSESSMENTS</span>
           </div>
           <h1 className="text-4xl sm:text-6xl font-black tracking-tight text-white mb-4 leading-tight">
             Play, Compete &{' '}
@@ -1501,8 +1780,8 @@ function LandingGate({
             </span>
           </h1>
           <p className="text-purple-200/75 text-base sm:text-lg font-medium">
-            Step into the Wayground classroom arena. Educators host live games behind a
-            verified studio while students join in seconds with a 6-digit Game PIN.
+            Host live classroom quizzes with real-time tab-switch anti-cheat detection, saved
+            session reports, and instant CSV score exports.
           </p>
         </div>
 
@@ -1524,22 +1803,22 @@ function LandingGate({
 
               <h2 className="text-2xl font-black text-white mb-2">Teacher Portal</h2>
               <p className="text-purple-200/70 text-sm leading-relaxed mb-6">
-                Build interactive quizzes, host live arcade lobbies with 6-digit PINs, and view
-                real-time leaderboards & class accuracy breakdowns.
+                Save custom quizzes, monitor student integrity live, generate class reports, and
+                export scores to Excel/CSV.
               </p>
 
               <ul className="space-y-2.5 text-xs font-semibold text-purple-100/90 mb-8">
                 <li className="flex items-center gap-2">
                   <CheckCircle2 className="w-4 h-4 text-amber-400 shrink-0" />
-                  <span>Protected quiz studio & private answer keys</span>
+                  <span>Permanent quiz & student report storage</span>
                 </li>
                 <li className="flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-amber-400 shrink-0" />
-                  <span>Real-time classroom host controls & live leaderboard</span>
+                  <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0" />
+                  <span>Live tab-switch, window-blur & copy anti-cheat monitor</span>
                 </li>
                 <li className="flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-amber-400 shrink-0" />
-                  <span>Built-in Bot Simulator for instant solo testing</span>
+                  <FileSpreadsheet className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>1-click CSV score & integrity report export</span>
                 </li>
               </ul>
             </div>
@@ -1574,8 +1853,8 @@ function LandingGate({
 
               <h2 className="text-2xl font-black text-white mb-2">Student Portal</h2>
               <p className="text-purple-200/70 text-sm leading-relaxed mb-6">
-                Enter the 6-digit Game PIN from any phone, tablet, or browser tab. Receives only
-                the active question—never exposing upcoming questions or answer keys.
+                Enter the 6-digit Game PIN from any phone, tablet, or browser tab. Protected by
+                active focus-monitoring and answer-key isolation.
               </p>
 
               <ul className="space-y-2.5 text-xs font-semibold text-purple-100/90 mb-8">
@@ -1672,7 +1951,8 @@ function TeacherLoginGate({
 
         <h2 className="text-2xl font-black text-white mb-1">Educator Sign In</h2>
         <p className="text-purple-200/70 text-sm mb-6">
-          Sign in with your verified Educator account to manage quizzes and host live games.
+          Sign in with your verified Educator account to manage quizzes, view saved reports,
+          and monitor live integrity.
         </p>
 
         <form onSubmit={handleSubmit} className="space-y-4">
@@ -1734,13 +2014,15 @@ function TeacherLoginGate({
 }
 
 // ============================================================================
-// 3. TEACHER PORTAL
+// 3. TEACHER PORTAL (QUIZZES, CREATOR, LIVE HOST + ANTI-CHEAT, SAVED REPORTS)
 // ============================================================================
 
 function TeacherPortal({
   educatorEmail,
   quizzes,
   setQuizzes,
+  savedReports,
+  setSavedReports,
   supabase,
   sbStatus,
   teacherTab,
@@ -1762,6 +2044,8 @@ function TeacherPortal({
   educatorEmail: string;
   quizzes: Quiz[];
   setQuizzes: React.Dispatch<React.SetStateAction<Quiz[]>>;
+  savedReports: SavedSessionReport[];
+  setSavedReports: React.Dispatch<React.SetStateAction<SavedSessionReport[]>>;
   supabase: any;
   sbStatus: string;
   teacherTab: TeacherTab;
@@ -1780,6 +2064,8 @@ function TeacherPortal({
   onSwitchToStudentPreview: () => void;
   showToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }) {
+  const [selectedReportId, setSelectedReportId] = useState<string | null>(null);
+
   const handleCreateNewQuiz = () => {
     soundEngine.click();
     setEditingQuiz({
@@ -1821,12 +2107,12 @@ function TeacherPortal({
         questions: quizToSave.questions
       });
       if (error) {
-        showToast(`Saved locally (sync warning: ${error.message})`, 'error');
+        showToast(`Saved locally (cloud sync warning: ${error.message})`, 'error');
       } else {
-        showToast(`Quiz "${quizToSave.title}" saved to library!`, 'success');
+        showToast(`Quiz "${quizToSave.title}" saved permanently!`, 'success');
       }
     } else {
-      showToast(`Quiz "${quizToSave.title}" saved to library!`, 'success');
+      showToast(`Quiz "${quizToSave.title}" saved permanently!`, 'success');
     }
 
     setEditingQuiz(null);
@@ -1842,13 +2128,26 @@ function TeacherPortal({
     showToast('Quiz deleted.', 'info');
   };
 
+  const handleDeleteReport = async (reportId: string) => {
+    soundEngine.click();
+    setSavedReports((prev) => prev.filter((r) => r.id !== reportId));
+    if (selectedReportId === reportId) setSelectedReportId(null);
+    if (supabase && sbStatus === 'connected') {
+      await supabase.from('session_reports').delete().eq('id', reportId);
+    }
+    showToast('Session report deleted.', 'info');
+  };
+
+  const activeReport =
+    savedReports.find((r) => r.id === selectedReportId) || savedReports[0] || null;
+
   return (
     <div className="max-w-7xl w-full mx-auto px-4 sm:px-6 py-8 flex-1">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-6 mb-8 border-b-2 border-purple-500/20">
         <div>
           <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider text-emerald-400 mb-1">
-            <Unlock className="w-3.5 h-3.5" />
-            <span>{educatorEmail || 'Authenticated Educator Workspace'}</span>
+            <FolderCheck className="w-3.5 h-3.5" />
+            <span>{educatorEmail || 'Authenticated Educator Workspace'} • Auto-Saved</span>
           </div>
           <h1 className="text-2xl sm:text-3xl font-black text-white">Teacher Control Center</h1>
         </div>
@@ -1880,6 +2179,21 @@ function TeacherPortal({
             <span>Create Quiz</span>
           </button>
 
+          <button
+            onClick={() => {
+              soundEngine.click();
+              setTeacherTab('reports');
+            }}
+            className={`px-4 py-2.5 rounded-2xl text-xs font-extrabold border-b-[3px] flex items-center gap-1.5 transition-all cursor-pointer active:translate-y-0.5 active:border-b-0 ${
+              teacherTab === 'reports'
+                ? 'bg-amber-500 border-amber-800 text-slate-950 shadow-md'
+                : 'bg-[#251142] border-[#130624] text-amber-300 hover:bg-[#311757]'
+            }`}
+          >
+            <BarChart3 className="w-3.5 h-3.5" />
+            <span>Saved Reports ({savedReports.length})</span>
+          </button>
+
           {hostSession && (
             <button
               onClick={() => {
@@ -1907,6 +2221,7 @@ function TeacherPortal({
         </div>
       </div>
 
+      {/* TAB 1: SAVED QUIZZES */}
       {teacherTab === 'dashboard' && (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
           {quizzes.map((quiz, qCardIdx) => {
@@ -1977,6 +2292,7 @@ function TeacherPortal({
         </div>
       )}
 
+      {/* TAB 2: QUIZ CREATOR / EDITOR */}
       {teacherTab === 'editor' && editingQuiz && (
         <QuizEditor
           quiz={editingQuiz}
@@ -1989,6 +2305,7 @@ function TeacherPortal({
         />
       )}
 
+      {/* TAB 3: LIVE HOST ARENA */}
       {teacherTab === 'live_host' && hostSession && (
         <LiveHostRoom
           session={hostSession}
@@ -2002,6 +2319,201 @@ function TeacherPortal({
           onSwitchToStudentPreview={onSwitchToStudentPreview}
           showToast={showToast}
         />
+      )}
+
+      {/* TAB 4: SAVED RESULTS, REPORTS, ANTI-CHEAT LOGS & CSV EXPORT */}
+      {teacherTab === 'reports' && (
+        <div className="space-y-6">
+          {savedReports.length === 0 ? (
+            <div className="rounded-3xl bg-[#22103B] border-2 border-dashed border-purple-500/30 p-12 text-center space-y-3">
+              <BarChart3 className="w-12 h-12 text-amber-400 mx-auto" />
+              <h3 className="text-xl font-black text-white">No Saved Session Reports Yet</h3>
+              <p className="text-sm text-purple-200/75 max-w-md mx-auto">
+                Host a live quiz and click <strong>End Game</strong> when finished. Student
+                scores, accuracy stats, and anti-cheat logs will automatically appear here.
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              {/* Left Sidebar: Saved Sessions List */}
+              <div className="space-y-3">
+                <h2 className="text-sm font-black uppercase tracking-wider text-purple-300 px-1">
+                  Completed Sessions ({savedReports.length})
+                </h2>
+                {savedReports.map((rep) => {
+                  const isSelected = activeReport?.id === rep.id;
+                  return (
+                    <div
+                      key={rep.id}
+                      onClick={() => {
+                        soundEngine.click();
+                        setSelectedReportId(rep.id);
+                      }}
+                      className={`p-4 rounded-2xl border-2 transition-all cursor-pointer ${
+                        isSelected
+                          ? 'bg-[#2E1650] border-amber-400 shadow-lg'
+                          : 'bg-[#22103B] border-purple-500/25 hover:border-purple-400/50'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2 mb-2">
+                        <h3 className="font-black text-white text-sm">{rep.quizTitle}</h3>
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleDeleteReport(rep.id);
+                          }}
+                          className="text-purple-400 hover:text-rose-400 p-1"
+                          title="Delete Report"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-purple-300/70 mb-3">
+                        PIN <span className="font-mono font-bold text-white">{rep.pin}</span> •{' '}
+                        {rep.playedAt}
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] font-extrabold">
+                        <span className="px-2.5 py-0.5 rounded-full bg-purple-500/20 text-purple-200">
+                          {rep.students.length} Students
+                        </span>
+                        <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300">
+                          {rep.avgAccuracy}% Avg
+                        </span>
+                        {rep.totalCheatFlags > 0 ? (
+                          <span className="px-2.5 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/40">
+                            ⚠️ {rep.totalCheatFlags} Flags
+                          </span>
+                        ) : (
+                          <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/10 text-emerald-300">
+                            ✓ Clean
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Right Panel: Detailed Student Scores, Integrity Audit & CSV Export */}
+              {activeReport && (
+                <div className="lg:col-span-2 rounded-3xl bg-[#22103B] border-2 border-purple-500/25 p-6 sm:p-8 space-y-6">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-purple-500/20">
+                    <div>
+                      <span className="text-xs font-extrabold uppercase tracking-wider text-amber-300">
+                        Official Session Report • PIN {activeReport.pin}
+                      </span>
+                      <h2 className="text-2xl font-black text-white mt-0.5">
+                        {activeReport.quizTitle}
+                      </h2>
+                      <p className="text-xs text-purple-300/75 mt-1">{activeReport.playedAt}</p>
+                    </div>
+
+                    <button
+                      onClick={() => {
+                        soundEngine.click();
+                        exportReportToCSV(activeReport);
+                        showToast('Exported student scores & integrity log to CSV!', 'success');
+                      }}
+                      className="px-5 py-3 rounded-2xl bg-gradient-to-b from-[#10B981] to-[#059669] hover:brightness-110 border-b-[4px] border-[#065F46] active:border-b-0 active:translate-y-0.5 text-white font-black text-xs uppercase tracking-wider flex items-center gap-2 shadow-lg cursor-pointer shrink-0"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>Export Scores (CSV)</span>
+                    </button>
+                  </div>
+
+                  {/* Summary KPI Cards */}
+                  <div className="grid grid-cols-3 gap-3">
+                    <div className="p-4 rounded-2xl bg-[#170A29] border border-purple-500/20">
+                      <p className="text-[11px] font-bold uppercase text-purple-300/70">
+                        Participants
+                      </p>
+                      <p className="text-2xl font-black text-white mt-1">
+                        {activeReport.students.length}
+                      </p>
+                    </div>
+                    <div className="p-4 rounded-2xl bg-[#170A29] border border-purple-500/20">
+                      <p className="text-[11px] font-bold uppercase text-purple-300/70">
+                        Class Accuracy
+                      </p>
+                      <p className="text-2xl font-black text-emerald-400 mt-1">
+                        {activeReport.avgAccuracy}%
+                      </p>
+                    </div>
+                    <div className="p-4 rounded-2xl bg-[#170A29] border border-purple-500/20">
+                      <p className="text-[11px] font-bold uppercase text-purple-300/70">
+                        Anti-Cheat Alerts
+                      </p>
+                      <p
+                        className={`text-2xl font-black mt-1 ${
+                          activeReport.totalCheatFlags > 0 ? 'text-rose-400' : 'text-emerald-400'
+                        }`}
+                      >
+                        {activeReport.totalCheatFlags}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Student Results & Integrity Table */}
+                  <div className="overflow-x-auto rounded-2xl border border-purple-500/20">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="bg-[#150826] text-[11px] font-black uppercase tracking-wider text-purple-300 border-b border-purple-500/20">
+                          <th className="py-3 px-4">Rank</th>
+                          <th className="py-3 px-4">Student</th>
+                          <th className="py-3 px-4">Score</th>
+                          <th className="py-3 px-4">Correct</th>
+                          <th className="py-3 px-4">Integrity Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-purple-500/15 text-xs">
+                        {[...activeReport.students]
+                          .sort((a, b) => b.score - a.score)
+                          .map((st, idx) => (
+                            <tr key={st.id} className="hover:bg-purple-500/5">
+                              <td className="py-3 px-4 font-black text-amber-300">#{idx + 1}</td>
+                              <td className="py-3 px-4">
+                                <div className="flex items-center gap-2">
+                                  <span className="text-lg">{st.avatar.emoji}</span>
+                                  <div>
+                                    <p className="font-bold text-white">{st.nickname}</p>
+                                    {st.cheatLogs && st.cheatLogs.length > 0 && (
+                                      <p className="text-[10px] text-rose-300 mt-0.5">
+                                        {st.cheatLogs
+                                          .map((l) => `Q${l.questionNumber}: ${l.label}`)
+                                          .join(' • ')}
+                                      </p>
+                                    )}
+                                  </div>
+                                </div>
+                              </td>
+                              <td className="py-3 px-4 font-mono font-black text-fuchsia-300">
+                                {st.score.toLocaleString()}
+                              </td>
+                              <td className="py-3 px-4 font-bold text-purple-100">
+                                {st.correctCount || 0} / {activeReport.totalQuestions}
+                              </td>
+                              <td className="py-3 px-4">
+                                {st.cheatCount > 0 ? (
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-rose-500/20 border border-rose-500/40 text-rose-300 font-black text-[10px]">
+                                    <ShieldAlert className="w-3 h-3" />
+                                    {st.cheatCount} Flag{st.cheatCount > 1 ? 's' : ''}
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-300 font-bold text-[10px]">
+                                    ✓ Verified Clean
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       )}
     </div>
   );
@@ -2077,7 +2589,7 @@ function QuizEditor({
         <div className="flex items-center justify-between">
           <h2 className="text-xl font-black text-white">Quiz Studio Settings</h2>
           <span className="text-xs font-bold text-amber-300 bg-amber-400/15 px-3 py-1 rounded-full border border-amber-400/30">
-            Answer keys stored privately
+            Auto-saved to your library
           </span>
         </div>
 
@@ -2241,7 +2753,7 @@ function QuizEditor({
 }
 
 // ============================================================================
-// LIVE HOST CONTROL ROOM (TEACHER VIEW)
+// LIVE HOST CONTROL ROOM (TEACHER VIEW + ANTI-CHEAT + CSV EXPORT)
 // ============================================================================
 
 function LiveHostRoom({
@@ -2276,6 +2788,11 @@ function LiveHostRoom({
     [session.students]
   );
 
+  const totalCheatAlerts = useMemo(
+    () => session.students.reduce((acc, s) => acc + (s.cheatCount || 0), 0),
+    [session.students]
+  );
+
   useEffect(() => {
     if (session.phase !== 'question' || !currentQ) return;
     const updateTimer = () => {
@@ -2307,13 +2824,18 @@ function LiveHostRoom({
     <div className="space-y-6">
       <div className="rounded-3xl bg-gradient-to-r from-[#281247] via-[#341659] to-[#230F3E] border-2 border-purple-400/35 p-6 shadow-2xl flex flex-col lg:flex-row items-center justify-between gap-6">
         <div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs font-extrabold uppercase tracking-wider text-amber-300">
               Live Arena • {session.quizTitle}
             </span>
             <span className="text-[10px] font-black px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-400/40">
-              Live Sync
+              Anti-Cheat Guard Active
             </span>
+            {totalCheatAlerts > 0 && (
+              <span className="text-[10px] font-black px-2.5 py-0.5 rounded-full bg-rose-500/25 text-rose-200 border border-rose-500/50 animate-pulse">
+                ⚠️ {totalCheatAlerts} Integrity Alert{totalCheatAlerts > 1 ? 's' : ''}
+              </span>
+            )}
           </div>
           <div className="flex items-center gap-4 mt-2">
             <div>
@@ -2397,7 +2919,7 @@ function LiveHostRoom({
               <span>
                 {session.currentQuestionIndex + 1 < session.questions.length
                   ? 'Next Question'
-                  : 'View Final Podium'}
+                  : 'View Final Podium & Save Report'}
               </span>
               <ArrowRight className="w-4 h-4" />
             </button>
@@ -2408,15 +2930,34 @@ function LiveHostRoom({
               onClick={onEndSession}
               className="px-4 py-3 rounded-2xl bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border-b-[3px] border-rose-950 text-xs font-extrabold cursor-pointer"
             >
-              End Game
+              End & Save Report
             </button>
           ) : (
-            <button
-              onClick={onCloseRoom}
-              className="px-5 py-3 rounded-2xl bg-[#2F1750] hover:bg-[#3C1E66] border-b-[3px] border-[#130624] text-white text-xs font-extrabold cursor-pointer"
-            >
-              Close Room & Return
-            </button>
+            <>
+              <button
+                onClick={() => {
+                  soundEngine.click();
+                  exportReportToCSV({
+                    quizTitle: session.quizTitle,
+                    pin: session.pin,
+                    totalQuestions: session.questions.length,
+                    students: session.students
+                  });
+                  showToast('Exported CSV score & integrity report!', 'success');
+                }}
+                className="px-5 py-3 rounded-2xl bg-gradient-to-b from-[#10B981] to-[#059669] border-b-[4px] border-[#065F46] text-white text-xs font-black flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                <span>Export CSV</span>
+              </button>
+
+              <button
+                onClick={onCloseRoom}
+                className="px-5 py-3 rounded-2xl bg-[#2F1750] hover:bg-[#3C1E66] border-b-[3px] border-[#130624] text-white text-xs font-extrabold cursor-pointer"
+              >
+                View Saved Reports →
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -2551,19 +3092,33 @@ function LiveHostRoom({
           <div className="rounded-3xl bg-[#22103B] border-2 border-purple-500/25 p-6">
             <h3 className="text-base font-black text-white flex items-center gap-2 mb-4">
               <Trophy className="w-5 h-5 text-amber-400" />
-              <span>Live Leaderboard</span>
+              <span>Live Leaderboard & Integrity</span>
             </h3>
             <div className="space-y-2.5">
               {sortedStudents.map((st, rank) => (
                 <div
                   key={st.id}
-                  className="p-3 rounded-2xl bg-[#170A29] border border-purple-500/20 flex items-center justify-between"
+                  className={`p-3 rounded-2xl border flex items-center justify-between ${
+                    st.cheatCount > 0
+                      ? 'bg-rose-950/35 border-rose-500/50'
+                      : 'bg-[#170A29] border-purple-500/20'
+                  }`}
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
                     <span className="w-6 text-xs font-black text-amber-300">#{rank + 1}</span>
                     <span className="text-xl">{st.avatar.emoji}</span>
                     <div className="min-w-0">
-                      <p className="text-xs font-extrabold text-white truncate">{st.nickname}</p>
+                      <div className="flex items-center gap-1.5">
+                        <p className="text-xs font-extrabold text-white truncate">{st.nickname}</p>
+                        {st.cheatCount > 0 && (
+                          <span
+                            title={st.cheatLogs.map((l) => l.label).join(', ')}
+                            className="px-1.5 py-0.5 rounded bg-rose-500/30 text-rose-200 text-[9px] font-black"
+                          >
+                            ⚠️ {st.cheatCount}
+                          </span>
+                        )}
+                      </div>
                       {st.streak > 1 && (
                         <span className="text-[10px] font-bold text-amber-400 flex items-center gap-0.5">
                           <Flame className="w-3 h-3 fill-current" /> {st.streak}x streak
@@ -2612,7 +3167,9 @@ function LiveHostRoom({
                   </div>
 
                   <div className="flex flex-col items-center">
-                    <span className="text-4xl mb-1 animate-bounce">{sortedStudents[0].avatar.emoji}</span>
+                    <span className="text-4xl mb-1 animate-bounce">
+                      {sortedStudents[0].avatar.emoji}
+                    </span>
                     <p className="text-sm font-black text-amber-300 truncate max-w-full mb-1">
                       👑 {sortedStudents[0].nickname}
                     </p>
@@ -2651,7 +3208,9 @@ function LiveHostRoom({
                 <div
                   key={st.id}
                   className={`p-3.5 rounded-2xl border flex items-center justify-between ${
-                    idx === 0
+                    st.cheatCount > 0
+                      ? 'bg-rose-950/35 border-rose-500/50'
+                      : idx === 0
                       ? 'bg-amber-500/15 border-amber-400/50'
                       : 'bg-[#170A29] border-purple-500/20'
                   }`}
@@ -2661,7 +3220,14 @@ function LiveHostRoom({
                       {idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : `#${idx + 1}`}
                     </span>
                     <span className="text-xl">{st.avatar.emoji}</span>
-                    <span className="font-bold text-white text-sm">{st.nickname}</span>
+                    <div>
+                      <span className="font-bold text-white text-sm">{st.nickname}</span>
+                      {st.cheatCount > 0 && (
+                        <span className="ml-2 px-2 py-0.5 rounded-full bg-rose-500/25 text-rose-200 text-[10px] font-black">
+                          ⚠️ {st.cheatCount} Integrity Flag{st.cheatCount > 1 ? 's' : ''}
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <span className="font-mono font-black text-sm text-amber-300">
                     {st.score.toLocaleString()} pts
@@ -2782,13 +3348,14 @@ function StudentJoinGate({
             <Users className="w-6 h-6" />
           </div>
           <span className="text-[11px] font-black uppercase tracking-wider px-3 py-1 rounded-full bg-fuchsia-500/20 text-fuchsia-200 border border-fuchsia-400/30">
-            Player Arena
+            Monitored Arena
           </span>
         </div>
 
         <h2 className="text-2xl font-black text-white mb-1">Join a Live Quiz</h2>
         <p className="text-purple-200/70 text-sm mb-6">
-          Enter the 6-digit Game PIN from your teacher’s screen.
+          Enter the 6-digit Game PIN from your teacher’s screen. Stay on this tab during the
+          quiz!
         </p>
 
         {activeSession && (
@@ -2824,15 +3391,15 @@ function StudentJoinGate({
 
           <div>
             <label className="block text-xs font-extrabold uppercase tracking-wider text-purple-300 mb-1.5">
-              Your Nickname
+              Your Full Name / Nickname
             </label>
             <input
               type="text"
-              maxLength={18}
+              maxLength={22}
               required
               value={nickname}
               onChange={(e) => setNickname(e.target.value)}
-              placeholder="Enter display name..."
+              placeholder="Enter your name..."
               className="w-full px-4 py-3 rounded-2xl bg-[#130624] border-2 border-purple-500/30 text-white text-sm font-bold focus:outline-none focus:border-fuchsia-400"
             />
           </div>
@@ -2886,7 +3453,7 @@ function StudentJoinGate({
 }
 
 // ============================================================================
-// 5. SANDBOXED STUDENT QUIZ PLAYER
+// 5. SANDBOXED STUDENT QUIZ PLAYER WITH ANTI-CHEAT DETECTION
 // ============================================================================
 
 function StudentPortal({
@@ -2895,6 +3462,7 @@ function StudentPortal({
   selectedOption,
   submittedAnswerForQ,
   onSelectAnswer,
+  onReportCheatIncident,
   onChangeAvatar,
   onLeaveRoom
 }: {
@@ -2903,10 +3471,71 @@ function StudentPortal({
   selectedOption: number | null;
   submittedAnswerForQ: number | null;
   onSelectAnswer: (idx: number) => void;
+  onReportCheatIncident: (
+    type: 'tab_switch' | 'window_blur' | 'copy_attempt' | 'context_menu',
+    label: string
+  ) => void;
   onChangeAvatar: (av: AvatarOption) => void;
   onLeaveRoom: () => void;
 }) {
   const [secondsLeft, setSecondsLeft] = useState(0);
+  const [cheatWarningBanner, setCheatWarningBanner] = useState<string | null>(null);
+  const lastCheatTsRef = useRef<number>(0);
+
+  const triggerAntiCheat = (
+    type: 'tab_switch' | 'window_blur' | 'copy_attempt' | 'context_menu',
+    label: string
+  ) => {
+    const now = Date.now();
+    // Debounce duplicate blur+visibilitychange events firing within 1.5s
+    if (now - lastCheatTsRef.current < 1500) return;
+    lastCheatTsRef.current = now;
+
+    soundEngine.alertBeep();
+    setCheatWarningBanner(
+      `Anti-Cheat Alert: "${label}" detected and reported to your teacher!`
+    );
+    onReportCheatIncident(type, label);
+    setTimeout(() => setCheatWarningBanner(null), 5000);
+  };
+
+  // Active Anti-Cheat Listeners during live questions
+  useEffect(() => {
+    if (!session || !studentIdentity) return;
+    if (session.phase !== 'question' && session.phase !== 'question_results') return;
+
+    const handleVisibility = () => {
+      if (document.hidden) {
+        triggerAntiCheat('tab_switch', 'Switched Browser Tab / Minimized');
+      }
+    };
+
+    const handleWindowBlur = () => {
+      triggerAntiCheat('window_blur', 'Left Quiz Window Focus');
+    };
+
+    const handleCopy = (e: ClipboardEvent) => {
+      e.preventDefault();
+      triggerAntiCheat('copy_attempt', 'Attempted to Copy Question Text');
+    };
+
+    const handleContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+      triggerAntiCheat('context_menu', 'Right-Click / Inspect Attempt');
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('blur', handleWindowBlur);
+    document.addEventListener('copy', handleCopy);
+    document.addEventListener('contextmenu', handleContextMenu);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('blur', handleWindowBlur);
+      document.removeEventListener('copy', handleCopy);
+      document.removeEventListener('contextmenu', handleContextMenu);
+    };
+  }, [session?.phase, session?.pin, studentIdentity?.id]);
 
   if (!session || !studentIdentity || session.pin !== studentIdentity.pin) {
     return (
@@ -2934,7 +3563,8 @@ function StudentPortal({
     isBot: false,
     hasAnsweredCurrent: false,
     lastCorrect: null,
-    lastPointsEarned: 0
+    lastPointsEarned: 0,
+    cheatCount: 0
   };
 
   const sortedPlayers = [...session.students].sort((a, b) => b.score - a.score);
@@ -2955,7 +3585,15 @@ function StudentPortal({
   }, [session.phase, session.questionStartedAt, activeQ]);
 
   return (
-    <div className="max-w-4xl w-full mx-auto px-4 py-6 flex-1 flex flex-col">
+    <div className="max-w-4xl w-full mx-auto px-4 py-6 flex-1 flex flex-col select-none">
+      {/* Anti-Cheat Warning Banner */}
+      {cheatWarningBanner && (
+        <div className="mb-4 p-4 rounded-2xl bg-rose-950/95 border-2 border-rose-500 text-rose-100 text-xs sm:text-sm font-black flex items-center gap-3 shadow-xl animate-pulse">
+          <ShieldAlert className="w-6 h-6 text-rose-400 shrink-0" />
+          <span>{cheatWarningBanner}</span>
+        </div>
+      )}
+
       <div className="rounded-3xl bg-[#22103B] border-2 border-purple-500/30 p-4 mb-6 flex flex-wrap items-center justify-between gap-4 shadow-xl">
         <div className="flex items-center gap-3">
           <div
@@ -2969,6 +3607,11 @@ function StudentPortal({
               <span className="text-[11px] font-mono font-bold px-2.5 py-0.5 rounded-full bg-[#130624] text-purple-200 border border-purple-500/25">
                 PIN {session.pin}
               </span>
+              {me.cheatCount > 0 && (
+                <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-rose-500/25 text-rose-200 border border-rose-500/40">
+                  ⚠️ {me.cheatCount} Flag{me.cheatCount > 1 ? 's' : ''}
+                </span>
+              )}
             </div>
             <p className="text-xs font-medium text-purple-300/75">{session.quizTitle}</p>
           </div>
@@ -3013,7 +3656,7 @@ function StudentPortal({
             You’re in, {me.nickname}!
           </h2>
           <p className="text-purple-200/75 text-sm max-w-md mb-8 font-medium">
-            Get ready! Waiting for your teacher to start the arena ({session.students.length}{' '}
+            Get ready! Keep this browser tab active once the quiz starts ({session.students.length}{' '}
             players connected).
           </p>
 
