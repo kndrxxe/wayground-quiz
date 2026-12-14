@@ -1404,45 +1404,37 @@ export default function App() {
     setTeacherTab('reports');
   };
   useEffect(() => {
-  if (!supabase || sbStatus !== 'connected' || !user) return;
+    if (!supabase || sbStatus !== 'connected') return;
 
-  const loadCloudData = async () => {
-    // 1. Existing quizzes fetch
-    const { data: quizRows } = await supabase
-      .from('quizzes')
-      .select('*')
-      .order('created_at', { ascending: false });
+    const loadCloudData = async () => {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session?.user) return;
 
-    if (quizRows) {
-      // ... your existing setQuizzes logic
-    }
+      const { data: reportRows, error: reportError } = await supabase
+        .from('session_reports')
+        .select('*')
+        .order('created_at', { ascending: false });
 
-    // 2. ADD / REPLACE THE SESSION REPORTS FETCH RIGHT HERE:
-    const { data: reportRows, error: reportError } = await supabase
-      .from('session_reports')
-      .select('*')
-      .order('created_at', { ascending: false });
+      if (!reportError && reportRows) {
+        setSavedReports(
+          reportRows.map((r: any) => ({
+            id: r.id,
+            pin: r.pin,
+            quizId: r.quiz_id,
+            quizTitle: r.quiz_title,
+            playedAt: r.played_at || new Date(r.created_at).toLocaleString(),
+            totalQuestions: r.total_questions,
+            avgAccuracy: r.avg_accuracy,
+            totalCheatFlags: r.total_cheat_flags,
+            students: r.students || [],
+            questionStats: r.question_stats || []
+          }))
+        );
+      }
+    };
 
-    if (!reportError && reportRows) {
-      setSavedReports(
-        reportRows.map((r: any) => ({
-          id: r.id,
-          pin: r.pin,
-          quizId: r.quiz_id,
-          quizTitle: r.quiz_title,
-          playedAt: r.played_at || new Date(r.created_at).toLocaleString(),
-          totalQuestions: r.total_questions,
-          avgAccuracy: r.avg_accuracy,
-          totalCheatFlags: r.total_cheat_flags,
-          students: r.students || [],
-          questionStats: r.question_stats || []
-        }))
-      );
-    }
-  };
-
-  loadCloudData();
-}, [supabase, sbStatus, user]); // (or your auth user state variable)
+    loadCloudData();
+  }, [sbStatus]);
 
   useEffect(() => {
     if (!hostSession || hostSession.phase !== 'question') return;
