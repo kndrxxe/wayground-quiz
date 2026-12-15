@@ -1173,6 +1173,7 @@ export default function App() {
 
   const persistCompletedReport = async (sessionToSave: LiveHostSession) => {
     if (sessionToSave.savedToReports) return;
+    if (sessionToSave.students.length === 0) return;
 
     const totalPossible =
       sessionToSave.students.length * Math.max(1, sessionToSave.questions.length);
@@ -1201,6 +1202,7 @@ export default function App() {
     };
 
     setSavedReports((prev) => [newReport, ...prev]);
+    sessionToSave.savedToReports = true;
 
     if (supabase && sbStatus === 'connected') {
       try {
@@ -1386,11 +1388,13 @@ export default function App() {
     const endedSession: LiveHostSession = {
       ...hostSession,
       phase: 'ended',
-      savedToReports: true
+      savedToReports: false
     };
     setHostSession(endedSession);
     await persistCompletedReport(endedSession);
-    broadcastSafeState(endedSession);
+    const savedSession = { ...endedSession, savedToReports: true };
+    setHostSession(savedSession);
+    broadcastSafeState(savedSession);
     showToast('Game ended & full results report saved permanently!', 'success');
   };
 
